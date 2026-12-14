@@ -6,7 +6,7 @@ from typing import Dict, List
 from urllib.parse import unquote, urlparse
 
 from mcp.server.fastmcp import Context, FastMCP
-from mcp.types import Resource, TextResourceContents
+from mcp.types import TextResourceContents
 from watchdog.events import FileSystemEventHandler
 from watchdog.observers import Observer
 
@@ -215,9 +215,9 @@ async def read_resource(uri: str, ctx: Context) -> TextResourceContents:
     )
 
 
-def main():
+async def async_main():
     roots = allowed_roots()
-    loop = asyncio.get_event_loop()
+    loop = asyncio.get_running_loop()
     observer = Observer()
     for root in roots:
         observer.schedule(Watcher(loop), path=str(root), recursive=True)
@@ -227,11 +227,15 @@ def main():
     else:
         logger.warning("No allowed roots configured; file watching and reads are disabled")
     try:
-        mcp.run(transport="stdio")
+        await mcp.run_async(transport="stdio")
     finally:
         if observer.is_alive():
             observer.stop()
             observer.join()
+
+
+def main():
+    asyncio.run(async_main())
 
 
 if __name__ == "__main__":
