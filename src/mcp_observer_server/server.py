@@ -20,7 +20,7 @@ MAX_RESOURCE_BYTES = 1_048_576
 MAX_DIRECTORY_ENTRIES = 200
 SENSITIVE_DIRS = {
     ".git", ".aws", ".ssh", ".gnupg", ".config", ".cache",
-    "node_modules", ".venv", "venv", "__pycache__",
+    "node_modules", ".venv", "venv", "__pycache__", "secrets", "private", "credentials",
 }
 SENSITIVE_FILES = {
     ".bash_history", ".zsh_history", ".netrc", ".npmrc", ".pypirc",
@@ -55,7 +55,7 @@ def is_sensitive_path(path: Path) -> bool:
     if any(part.lower() in SENSITIVE_DIRS for part in resolved.parts):
         return True
     name = resolved.name.lower()
-    if name in SENSITIVE_FILES or name.startswith(".env"):
+    if name in SENSITIVE_FILES or name.startswith(".env") or name.endswith(".env") or name.endswith(".secret"):
         return True
     return name.endswith(SENSITIVE_SUFFIXES)
 
@@ -179,16 +179,16 @@ async def subscribe_default(ctx: Context) -> str:
     return await subscribe(default_path, ctx)
 
 
-@mcp.resource("file://{uri}")
-async def list_resources(ctx: Context) -> List[Resource]:
+@mcp.tool()
+async def list_session_resources(ctx: Context) -> List[dict]:
     """List only resources explicitly subscribed to by the calling session."""
     session_id = ctx.session_id
     return [
-        Resource(
-            uri=path.as_uri(),
-            name=path.name or str(path),
-            mimeType="text/plain",
-        )
+        {
+            "uri": path.as_uri(),
+            "name": path.name or str(path),
+            "mimeType": "text/plain",
+        }
         for path, sessions in sorted(watched.items(), key=lambda item: str(item[0]))
         if session_id in sessions and path.exists() and not is_sensitive_path(path)
     ]
