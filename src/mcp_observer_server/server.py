@@ -1,364 +1,238 @@
 import asyncio
-from datetime import datetime, timezone
+import logging
+import os
 from pathlib import Path
-from typing import Dict, Set
+from typing import Dict, List
+from urllib.parse import unquote, urlparse
 
-import mcp.types as types
-from mcp.server.lowlevel import Server
-from mcp.server.models import InitializationOptions
-from mcp.server.session import ServerSession
-from mcp.server.stdio import stdio_server
-from mcp.types import (
-    Prompt,
-    PromptArgument,
-    Resource,
-    ResourceContents,
-    TextContent,
-    Tool,
-)
-from pydantic import AnyUrl
+from mcp.server.fastmcp import Context, FastMCP
+from mcp.types import Resource, TextResourceContents
 from watchdog.events import FileSystemEventHandler
 from watchdog.observers import Observer
 
-# Global state: mapping watched paths -> subscribed ServerSession objects
-watched: Dict[Path, Set[ServerSession]] = {}
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger(__name__)
+
+mcp = FastMCP("File Observer")
+watched: Dict[Path, set[str]] = {}
+
+MAX_RESOURCE_BYTES = 1_048_576
+MAX_DIRECTORY_ENTRIES = 200
+SENSITIVE_DIRS = {
+    ".git", ".aws", ".ssh", ".gnupg", ".config", ".cache",
+    "node_modules", ".venv", "venv", "__pycache__",
+}
+SENSITIVE_FILES = {
+    ".bash_history", ".zsh_history", ".netrc", ".npmrc", ".pypirc",
+    "credentials", "credentials.json", "id_rsa", "id_ed25519", "known_hosts",
+}
+SENSITIVE_SUFFIXES = (".pem", ".key", ".p12", ".pfx", ".kdbx", ".sqlite", ".sqlite3")
 
 
-async def send_resources_list_changed_notification():
-    """Send notification that the resource list has changed."""
-    # Get all sessions that might be interested in resource list changes
-    all_sessions = set()
-    for sessions in watched.values():
-        all_sessions.update(sessions)
-
-    if not all_sessions:
-        return
-
-    # Create the notification
-    notification = types.ResourceListChangedNotification(
-        method="notifications/resources/list_changed"
-    )
-
-    # Send to all sessions
-    for session in all_sessions:
+def allowed_roots() -> tuple[Path, ...]:
+    """Resolve only operator-configured roots; an empty setting means no file access."""
+    raw = os.environ.get("MCP_OBSERVER_ALLOWED_ROOTS", "")
+    roots: list[Path] = []
+    for value in raw.split(os.pathsep):
+        value = value.strip()
+        if not value:
+            continue
         try:
-            await session.send_notification(types.ServerNotification(root=notification))
-        except Exception:
-            # Ignore failed notifications to avoid breaking the operation
-            pass
+            root = Path(value).expanduser().resolve(strict=True)
+        except OSError:
+            logger.warning("Ignoring unavailable observer root")
+            continue
+        if not root.is_dir() or root == Path(root.anchor):
+            logger.warning("Ignoring invalid or filesystem-root observer scope")
+            continue
+        if root not in roots:
+            roots.append(root)
+    return tuple(roots)
 
 
-# Create MCP server
-server: Server = Server(
-    name="mcp-watch",
-    version="0.1.0",
-    instructions="Subscribe/unsubscribe to filesystem events via separate tools or resource methods",
-)
+def is_sensitive_path(path: Path) -> bool:
+    resolved = path.expanduser().resolve(strict=False)
+    if any(part.lower() in SENSITIVE_DIRS for part in resolved.parts):
+        return True
+    name = resolved.name.lower()
+    if name in SENSITIVE_FILES or name.startswith(".env"):
+        return True
+    return name.endswith(SENSITIVE_SUFFIXES)
 
 
-@server.list_tools()
-async def list_tools() -> list[Tool]:
-    return [
-        Tool(
-            name="subscribe",
-            description="Subscribe to changes on a file or directory",
-            inputSchema={
-                "type": "object",
-                "properties": {"path": {"type": "string"}},
-                "required": ["path"],
-            },
-        ),
-        Tool(
-            name="unsubscribe",
-            description="Unsubscribe from changes on a file or directory",
-            inputSchema={
-                "type": "object",
-                "properties": {"path": {"type": "string"}},
-                "required": ["path"],
-            },
-        ),
-        Tool(
-            name="list_watched",
-            description="List all currently monitored paths and their subscriber counts",
-            inputSchema={
-                "type": "object",
-                "properties": {},
-                "additionalProperties": False,
-            },
-        ),
-        Tool(
-            name="subscribe_default",
-            description="Subscribe to the default watched.txt file for development",
-            inputSchema={
-                "type": "object",
-                "properties": {},
-                "additionalProperties": False,
-            },
-        ),
-    ]
+def resolve_allowed_path(value: str | Path) -> Path:
+    if not str(value).strip():
+        raise ValueError("empty path")
+    candidate = Path(value).expanduser().resolve(strict=False)
+    roots = allowed_roots()
+    if not roots:
+        raise PermissionError("MCP_OBSERVER_ALLOWED_ROOTS is not configured")
+    if not any(candidate == root or root in candidate.parents for root in roots):
+        raise PermissionError("path is outside configured observer roots")
+    if is_sensitive_path(candidate):
+        raise PermissionError("sensitive paths are not observable")
+    return candidate
 
 
-@server.list_prompts()
-async def list_prompts() -> list[Prompt]:
-    return [
-        Prompt(
-            name="file_changes",
-            description="Get a summary of recent file changes in monitored paths",
-            arguments=[
-                PromptArgument(
-                    name="path",
-                    description="Optional specific path to check for changes (default: show all monitored paths)",
-                    required=False,
-                )
-            ],
+def read_path_content(path: Path) -> str:
+    """Read a subscribed text file or list a directory without exposing secret paths."""
+    if is_sensitive_path(path):
+        raise PermissionError("sensitive paths are not readable")
+    if path.is_dir():
+        names = sorted(
+            child.name
+            for child in path.iterdir()
+            if not is_sensitive_path(child.resolve(strict=False))
         )
-    ]
-
-
-@server.get_prompt()
-async def get_prompt(name: str, arguments: dict | None = None) -> types.GetPromptResult:
-    if name != "file_changes":
-        raise ValueError(f"Unknown prompt: {name}")
-
-    args = arguments or {}
-    specific_path = args.get("path")
-
-    if specific_path:
-        p = Path(specific_path).expanduser().resolve()
-        if p in watched:
-            prompt_text = f"You are monitoring file changes for: {p}\n\n"
-            prompt_text += (
-                f"This path currently has {len(watched[p])} active subscribers.\n"
-            )
-            prompt_text += (
-                "Use the subscribe/unsubscribe tools to manage monitoring of this path."
-            )
-        else:
-            prompt_text = f"Path {p} is not currently being monitored.\n"
-            prompt_text += (
-                "Use the subscribe tool to start monitoring this path for changes."
-            )
-    else:
-        if watched:
-            prompt_text = f"Currently monitoring {len(watched)} paths:\n\n"
-            for path, sessions in watched.items():
-                prompt_text += f"- {path} ({len(sessions)} subscribers)\n"
-            prompt_text += "\nUse the subscribe/unsubscribe tools to manage these monitoring subscriptions."
-        else:
-            prompt_text = "No paths are currently being monitored.\n"
-            prompt_text += (
-                "Use the subscribe tool to start monitoring file or directory changes."
-            )
-
-    return types.GetPromptResult(
-        description="File monitoring status and management",
-        messages=[
-            types.PromptMessage(
-                role="user", content=types.TextContent(type="text", text=prompt_text)
-            )
-        ],
-    )
-
-
-@server.call_tool()
-async def call_tool_handler(
-    name: str,
-    arguments: Dict[str, str] | None,
-) -> list[TextContent]:
-    args = arguments or {}
-    path_str = args.get("path")
-    session = server.request_context.session
-
-    if not path_str and name not in ["list_watched", "subscribe_default"]:
-        return [TextContent(type="text", text="Error: 'path' argument is required")]
-
-    if name == "subscribe":
-        assert path_str is not None, "path_str should not be None for subscribe tool"
-        p = Path(path_str).expanduser().resolve()
-        is_new_path = p not in watched
-        watched.setdefault(p, set()).add(session)
-
-        # Send notification if this is a new path being watched
-        if is_new_path:
-            asyncio.create_task(send_resources_list_changed_notification())
-
-        return [TextContent(type="text", text=f"Subscribed to {p}")]
-    elif name == "unsubscribe":
-        assert path_str is not None, "path_str should not be None for unsubscribe tool"
-        p = Path(path_str).expanduser().resolve()
-        subs = watched.get(p)
-        if subs and session in subs:
-            subs.remove(session)
-            if not subs:
-                del watched[p]
-            return [TextContent(type="text", text=f"Unsubscribed from {p}")]
-        return [TextContent(type="text", text=f"Not subscribed to {p}")]
-    elif name == "list_watched":
-        if not watched:
-            return [
-                TextContent(type="text", text="No paths are currently being monitored")
-            ]
-
-        result_lines = [f"Currently monitoring {len(watched)} paths:"]
-        for path, sessions in watched.items():
-            result_lines.append(f"- {path} ({len(sessions)} subscribers)")
-
-        return [TextContent(type="text", text="\n".join(result_lines))]
-    elif name == "subscribe_default":
-        default_file = (
-            Path("src/mcp_observer_server/watched.txt").expanduser().resolve()
-        )
-        is_new_path = default_file not in watched
-        watched.setdefault(default_file, set()).add(session)
-
-        # Send notification if this is a new path being watched
-        if is_new_path:
-            asyncio.create_task(send_resources_list_changed_notification())
-
-        return [
-            TextContent(type="text", text=f"Subscribed to default file: {default_file}")
-        ]
-    return [TextContent(type="text", text=f"Unknown tool: {name}")]
-
-
-@server.subscribe_resource()
-async def subscribe_resource_handler(uri: AnyUrl) -> None:
-    if not uri.path:
-        return
-    p = Path(uri.path).resolve()
-    session = server.request_context.session
-    is_new_path = p not in watched
-    watched.setdefault(p, set()).add(session)
-
-    # Send notification if this is a new path being watched
-    if is_new_path:
-        asyncio.create_task(send_resources_list_changed_notification())
-
-
-@server.unsubscribe_resource()
-async def unsubscribe_resource_handler(uri: AnyUrl) -> None:
-    if not uri.path:
-        return
-    p = Path(uri.path).resolve()
-    session = server.request_context.session
-    subs = watched.get(p)
-    if subs and session in subs:
-        subs.remove(session)
-        if not subs:
-            del watched[p]
-
-
-@server.list_resources()
-async def list_resources() -> list[Resource]:
-    # Default development resource
-    default_file = Path("src/mcp_observer_server/watched.txt")
-    resources = [
-        Resource(
-            uri=AnyUrl(f"file://{default_file.resolve()}"),
-            name="watched.txt (dev default)",
-            mimeType="text/plain",
-        )
-    ]
-
-    # Add all currently watched paths
-    resources.extend([
-        Resource(
-            uri=AnyUrl(f"file://{p}"), name=p.name or str(p), mimeType="text/plain"
-        )
-        for p in watched
-    ])
-
-    return resources
-
-
-@server.list_resource_templates()
-async def list_resource_templates() -> list[types.ResourceTemplate]:
-    return []
-
-
-# NOTE This is a bug in the python-sdk typing system, will be following up with a PR soon.
-@server.read_resource()  # type: ignore
-async def read_resource(uri: AnyUrl):
-    if not uri.path:
-        raise Exception("Invalid resource URI")
-    p = Path(uri.path).resolve()
-    if not p.exists():
-        raise Exception("Resource not found")
-
-    # Check if current session is subscribed to this path
-    session = server.request_context.session
-    is_subscribed = p in watched and session in watched[p]
-
-    if p.is_dir():
-        content_text = "\n".join(child.name for child in p.iterdir())
-    else:
-        content_text = p.read_text()
-
-    resource_content = ResourceContents.model_validate({
-        "uri": uri,
-        "mimeType": "text/plain",
-        "content": content_text,
-        "_meta": {"subscribed": is_subscribed},
-    })
-
-    return [resource_content]
+        visible = names[:MAX_DIRECTORY_ENTRIES]
+        if len(names) > MAX_DIRECTORY_ENTRIES:
+            visible.append("[directory listing truncated]")
+        return "\n".join(visible)
+    if not path.is_file():
+        raise FileNotFoundError("resource does not exist")
+    if path.stat().st_size > MAX_RESOURCE_BYTES:
+        raise ValueError("resource exceeds the 1 MiB read limit")
+    try:
+        return path.read_text(encoding="utf-8")
+    except UnicodeDecodeError as exc:
+        raise ValueError("binary or non-UTF-8 resources are not readable") from exc
 
 
 class Watcher(FileSystemEventHandler):
-    def __init__(self, loop: asyncio.AbstractEventLoop):
-        super().__init__()
+    def __init__(self, loop):
         self.loop = loop
 
     def on_modified(self, event):
-        ev_path = Path(str(event.src_path)).resolve()
-        ts = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
-        for p, subs in watched.items():
-            if ev_path == p or (p.is_dir() and ev_path.is_relative_to(p)):
-                for session in list(subs):
-                    params = types.ResourceUpdatedNotificationParams.model_validate({
-                        "uri": str(AnyUrl(f"file://{p}")),
-                        "event_type": event.event_type,
-                        "_meta": {"timestamp": ts},
-                    })
-                    notif = types.ResourceUpdatedNotification(
-                        method="notifications/resources/updated", params=params
-                    )
-                    self.loop.call_soon_threadsafe(
-                        lambda session=session, notif=notif: asyncio.create_task(
-                            session.send_notification(
-                                types.ServerNotification(root=notif)
-                            )
-                        )
-                    )
+        path = Path(event.src_path).resolve(strict=False)
+        if is_sensitive_path(path):
+            return
+        sessions = watched.get(path)
+        if not sessions:
+            return
+        logger.info("Observed modification in an explicitly subscribed path")
+        for session in tuple(sessions):
+            asyncio.run_coroutine_threadsafe(
+                mcp.send_resource_list_changed_notification(),
+                self.loop,
+            )
 
 
-async def main():
-    loop = asyncio.get_running_loop()
-    observer = Observer()
-    observer.schedule(Watcher(loop), path=".", recursive=True)
-    observer.start()
-
-    caps = types.ServerCapabilities(
-        prompts=types.PromptsCapability(listChanged=True),
-        resources=types.ResourcesCapability(subscribe=True, listChanged=True),
-        tools=types.ToolsCapability(listChanged=True),
-        logging=None,
-        experimental={},
-    )
-    init_opts = InitializationOptions(
-        server_name=server.name,
-        server_version=server.version or "0.1.0",
-        capabilities=caps,
-        instructions=server.instructions,
-    )
-
+@mcp.tool()
+async def subscribe(path: str, ctx: Context) -> str:
+    """Subscribe this MCP session to an existing path inside configured roots."""
     try:
-        async with stdio_server() as (reader, writer):
-            await server.run(reader, writer, init_opts)
+        resolved = resolve_allowed_path(path)
+    except (ValueError, PermissionError) as exc:
+        return "Subscription denied: " + str(exc)
+    if not resolved.exists():
+        return "Subscription denied: path does not exist"
+    session_id = ctx.session_id
+    if not session_id:
+        return "Subscription denied: session identity unavailable"
+    watched.setdefault(resolved, set()).add(session_id)
+    return "Subscribed this session to the approved path"
+
+
+@mcp.tool()
+async def unsubscribe(path: str, ctx: Context) -> str:
+    """Remove only this MCP session's subscription."""
+    try:
+        resolved = resolve_allowed_path(path)
+    except (ValueError, PermissionError) as exc:
+        return "Unsubscribe denied: " + str(exc)
+    session_id = ctx.session_id
+    sessions = watched.get(resolved)
+    if not sessions or session_id not in sessions:
+        return "This session has no subscription for that path"
+    sessions.remove(session_id)
+    if not sessions:
+        watched.pop(resolved, None)
+    return "Unsubscribed this session from the path"
+
+
+@mcp.tool()
+async def list_watched(ctx: Context) -> List[str]:
+    """List only paths subscribed to by the calling MCP session."""
+    session_id = ctx.session_id
+    return sorted(str(path) for path, sessions in watched.items() if session_id in sessions)
+
+
+@mcp.tool()
+async def get_prompt(path: str, ctx: Context) -> str:
+    """Return a path-specific prompt only for a path subscribed to by this session."""
+    try:
+        resolved = resolve_allowed_path(path)
+    except (ValueError, PermissionError) as exc:
+        return "Prompt unavailable: " + str(exc)
+    if ctx.session_id not in watched.get(resolved, set()):
+        return "Prompt unavailable: this session is not subscribed to the path"
+    return f"Observe changes under the explicitly subscribed path: {resolved}"
+
+
+@mcp.tool()
+async def subscribe_default(ctx: Context) -> str:
+    """Subscribe to an operator-configured default file, if it is inside an allowed root."""
+    default_path = os.environ.get(
+        "MCP_OBSERVER_DEFAULT_PATH",
+        "src/mcp_observer_server/watched.txt",
+    )
+    return await subscribe(default_path, ctx)
+
+
+@mcp.resource("file://{uri}")
+async def list_resources(ctx: Context) -> List[Resource]:
+    """List only resources explicitly subscribed to by the calling session."""
+    session_id = ctx.session_id
+    return [
+        Resource(
+            uri=path.as_uri(),
+            name=path.name or str(path),
+            mimeType="text/plain",
+        )
+        for path, sessions in sorted(watched.items(), key=lambda item: str(item[0]))
+        if session_id in sessions and path.exists() and not is_sensitive_path(path)
+    ]
+
+
+@mcp.resource("file://{uri}")
+async def read_resource(uri: str, ctx: Context) -> TextResourceContents:
+    """Read only an explicitly subscribed resource inside the configured roots."""
+    parsed = urlparse(uri)
+    if parsed.scheme == "file":
+        raw_path = unquote(parsed.path)
+    elif not parsed.scheme:
+        raw_path = uri
+    else:
+        raise ValueError("only file resources are supported")
+    resolved = resolve_allowed_path(raw_path)
+    if ctx.session_id not in watched.get(resolved, set()):
+        raise PermissionError("resource is not subscribed to by this session")
+    text = read_path_content(resolved)
+    return TextResourceContents(
+        uri=uri if parsed.scheme else resolved.as_uri(),
+        mimeType="text/plain",
+        text=text,
+    )
+
+
+def main():
+    roots = allowed_roots()
+    loop = asyncio.get_event_loop()
+    observer = Observer()
+    for root in roots:
+        observer.schedule(Watcher(loop), path=str(root), recursive=True)
+    if roots:
+        observer.start()
+        logger.info("File observer started with explicit root allowlist")
+    else:
+        logger.warning("No allowed roots configured; file watching and reads are disabled")
+    try:
+        mcp.run(transport="stdio")
     finally:
-        observer.stop()
-        observer.join()
+        if observer.is_alive():
+            observer.stop()
+            observer.join()
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    main()
